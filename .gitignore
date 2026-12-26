@@ -1,0 +1,4 @@
+# Las copias de seguridad llevan datos personales: nunca al repositorio
+ingresos-pasivos-*.json
+copia*.json
+.DS_Store
