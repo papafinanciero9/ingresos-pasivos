@@ -22,7 +22,7 @@ function eventSheet(key, date) {
       const e = getEvent(key, date); if (!e) return null;
       const src = findSrc(e.src), got = received(e, TODAY);
       const rows = [['Fecha', longText(e.date)]];
-      if (e.type === 'pay') rows.push(['Acciones con derecho', qtyText(e.shares)], ['Por acción', unit(e.perShare, e.cur)], ['Bruto', eur(e.gross)], ['Retención', pctText(e.ret)]);
+      if (e.type === 'pay') rows.push(['Acciones con derecho', (e.grown ? '≈ ' : '') + qtyText(e.shares)], ['Por acción', unit(e.perShare, e.cur)], ['Bruto', eur(e.gross)], ['Retención', pctText(e.ret)], ...(e.reinv ? [['Se reinvierte en', `≈ ${qtyText(Math.round(e.reinv * 1e4) / 1e4)} acciones`]] : []));
       if (e.real) rows.push(['Previsto', eur(e.calc)]);
       return `<div class="idt">${tile(src, 'l')}<div><b>${esc(e.name)}</b><span class="mu">${{ pay: 'Dividendo', bank: 'Promoción bancaria', int: 'Interés' }[e.type]}${e.label ? ' · ' + esc(e.label) : ''}</span></div></div>
         <div><div class="lead n">${eur(e.cents)}</div><p class="mu">${e.real ? 'Importe real recibido' : e.est ? 'Importe estimado' : 'Importe previsto, neto'} · ${relText(e.date, TODAY).toLowerCase()}</p></div>
@@ -64,7 +64,8 @@ function sourceSheet(id) {
       const y = nowYM().y, o = yearBySource(S, y, TODAY)[id] || { got: 0, left: 0 }, t = o.got + o.left, a = isAsset(s);
       const nx = upcoming(S, TODAY, 400, 14).find(e => e.src === id), cost = a && costOf(S, s), rows = [];
       if (a) {
-        rows.push(['Acciones', qtyText(s.shares)], ['Dividendo por acción', unit(s.perShare, s.cur)], ['Retención', pctText(s.ret || 0)], ['Neto al año', eur(annualNet(S, s))]);
+        const now = heldAt(S, s, TODAY), n1 = addMonths(nowYM().y, nowYM().m, 12), r4 = n => qtyText(Math.round(n * 1e4) / 1e4);
+        rows.push(['Acciones', now > s.shares ? '≈ ' + r4(now) : qtyText(s.shares)], ...(reinvests(s) ? [['Reinversión', `Automática, a ${unit(s.price, 'EUR')}`], ['Acciones en 12 meses', '≈ ' + r4(heldAt(S, s, clampDay(n1.y, n1.m, parseISO(TODAY).getDate())))]] : []), ['Dividendo por acción', unit(s.perShare, s.cur)], ['Retención', pctText(s.ret || 0)], ['Neto al año', eur(annualNet(S, s))]);
         if (cost) rows.push(['Precio medio de compra', eur(cost / s.shares)], ['Invertido', eur(cost)], ['Rentabilidad neta sobre coste', pctText(annualNet(S, s) / cost * 100)]);
       } else { rows.push([typeOf(s) === 'int' ? 'Importe previsto' : 'Importe', eur(s.amount * 100)]); if (s.from && !isOneOff(s)) rows.push(['Desde', shortText(s.from)]); if (s.to && !isOneOff(s)) rows.push(['Hasta', shortText(s.to)]); }
       const L = a ? [...lotsOf(s)].map((l, i) => ({ l, i })).sort((p, q) => q.l.date.localeCompare(p.l.date)) : [];
@@ -73,11 +74,11 @@ function sourceSheet(id) {
         ${nx ? `<ul class="rows">${eventRow(nx)}</ul>` : ''}
         <dl class="dl">${rows.map(([k, v]) => `<div><dt>${k}</dt><dd class="n">${v}</dd></div>`).join('')}</dl>
         ${s.note ? `<p class="mu sm">${esc(s.note)}</p>` : ''}
-        ${a ? `<section><h3 class="sec">Compras y ventas</h3>
+        ${a ? `<section><h3 class="sec">Compras y ventas</h3>${reinvests(s) ? '<p class="mu sm" style="margin-top:6px">Las reinversiones se suman solas. Registra aquí solo lo que compres o vendas tú.</p>' : ''}
           <form id="lotf" class="fields" style="margin:10px 0 14px"><div class="segs full" id="lotk"><button type="button" data-v="1" aria-pressed="true">Compra</button><button type="button" data-v="-1" aria-pressed="false">Venta</button></div>
           ${fld('lotq', 'Acciones', dec)}${fld('lotp', 'Precio (€)', `${dec} placeholder="Opcional"`)}${fld('lotd', 'Fecha', `type="date" ${val(TODAY)} max="${TODAY}"`)}<button class="btn pri" style="align-self:end;min-height:48px">Registrar</button><p class="err full" role="alert" hidden></p></form>
-          <div>${L.map(({ l, i }) => `<div class="lot"><span class="n">${l.qty > 0 ? '+' : '−'}${qtyText(Math.abs(l.qty))} acciones<small>${shortText(l.date)}${l.price ? ' · a ' + unit(l.price, l.cur) : ''}</small></span><button class="ib" data-lot="${i}" aria-label="Quitar operación del ${shortText(l.date)}">${icon('trash-2')}</button></div>`).join('') || '<p class="mu sm">Sin operaciones registradas. Se usan tus acciones actuales para todas las fechas.</p>'}</div></section>` : ''}
-        <div class="acts"><button class="btn" data-x="edit">${icon('pencil')}Editar</button><button class="btn" data-x="pause">${icon(s.active === false ? 'play' : 'pause')}${s.active === false ? 'Reactivar' : 'Pausar'}</button><button class="btn bad" data-x="del">${icon('trash-2')}Eliminar</button></div>`;
+          <div>${L.map(({ l, i }) => `<div class="lot"><span class="n">${l.qty > 0 ? '+' : '−'}${qtyText(Math.abs(l.qty))} acciones<small>${l.drip ? 'Reinversión · ' : l.adj ? 'Ajuste · ' : ''}${shortText(l.date)}${l.price ? ' · a ' + unit(l.price, l.cur) : ''}</small></span><button class="ib" data-lot="${i}" aria-label="Quitar operación del ${shortText(l.date)}">${icon('trash-2')}</button></div>`).join('') || '<p class="mu sm">Sin operaciones registradas. Se usan tus acciones actuales para todas las fechas.</p>'}</div></section>` : ''}
+        ${a ? `<button class="btn w" data-x="pos">${icon('circle-check')}Igualar con mi bróker</button>` : ''}<div class="acts"><button class="btn" data-x="edit">${icon('pencil')}Editar</button><button class="btn" data-x="pause">${icon(s.active === false ? 'play' : 'pause')}${s.active === false ? 'Reactivar' : 'Pausar'}</button><button class="btn bad" data-x="del">${icon('trash-2')}Eliminar</button></div>`;
     },
     mount: (el, sh) => {
       const s = findSrc(id), today = TODAY;
@@ -92,6 +93,7 @@ function sourceSheet(id) {
         setTimeout(() => saveUndo(`${s.name} eliminado`, st => { st.assets = st.assets.filter(x => x.id !== id); st.banks = st.banks.filter(x => x.id !== id); }), r ? 260 : 0);
       };
       if (!isAsset(s)) return;
+      $('[data-x=pos]', el).onclick = () => positionSheet(id);
       $('#lotk', el).onclick = e => { const b = e.target.closest('button'); if (b) $$('#lotk button', el).forEach(x => x.setAttribute('aria-pressed', x === b)); };
       $('#lotf', el).onsubmit = e => {
         e.preventDefault(); const q = parseNum($('#lotq', el).value) * +$('#lotk [aria-pressed=true]', el).dataset.v, p = parseNum($('#lotp', el).value), d = $('#lotd', el).value, err = $('#lotf .err', el);
@@ -103,6 +105,16 @@ function sourceSheet(id) {
       $$('[data-lot]', el).forEach(b => b.onclick = () => { const l = lotsOf(findSrc(id))[+b.dataset.lot], k = JSON.stringify(l); saveUndo('Operación quitada', st => { const x = st.assets.find(a => a.id === id), i = x ? x.lots.findIndex(z => JSON.stringify(z) === k) : -1; if (i < 0) return; x.lots.splice(i, 1); x.shares = Math.max(0, r6(x.shares - l.qty)); }); });
     }
   });
+}
+
+/* ---------- igualar la posición con la del bróker ---------- */
+function positionSheet(id) {
+  const s = findSrc(id), sh = openSheet({ title: 'Igualar con mi bróker', body: () => `<p class="mu">Copia los datos de tu posición en ${esc(s.name)}. Las diferencias se corrigen solas y lo ya cobrado no cambia.</p><form class="fields">${fld('p-sh', 'Acciones', `${dec} ${val(inputNum(heldAt(store.s, s, TODAY)))}`)}${fld('p-tot', 'Valor total (€)', `${dec} placeholder="Opcional"`, 'Para actualizar el precio de las reinversiones')}<p class="err full" role="alert"></p><button class="btn pri full" style="min-height:48px">Guardar</button></form>`,
+    mount: el => { $('form', el).onsubmit = e => {
+      e.preventDefault(); const q = parseNum($('#p-sh', el).value), raw = $('#p-tot', el).value.trim(), t = parseNum(raw), today = TODAY;
+      if (!(q > 0) || (raw && !(t > 0))) { $('.err', el).textContent = 'Escribe números válidos, por ejemplo 145,64.'; return; }
+      sh.close(); saveUndo('Posición actualizada', st => { const x = st.assets.find(a => a.id === id); if (x) setPosition(st, x, q, raw ? Math.round(t / q * 1e4) / 1e4 : 0, today); });
+    }; } });
 }
 
 /* ---------- catálogo ---------- */
@@ -149,6 +161,7 @@ function sourceForm({ id, type, preset = {} }) {
         ${fld('f-ret', 'Retención total (%)', `${dec} ${val(inputNum(d.ret))}`, '19 en euros. 31,15 en dólares: 15 en origen y 19 sobre el resto.')}${fld('f-day', 'Día de pago', `type="text" inputmode="numeric" ${val(d.payDay)}`)}
         ${old ? '' : fld('f-bd', 'Comprado el', `type="date" max="${TODAY}"`, 'Opcional: no cuenta pagos anteriores') + fld('f-bp', 'Precio de compra (€)', `${dec} placeholder="Opcional"`)}`
       : `${fld('f-am', 'Importe (€)', `${dec} ${val(inputNum(d.amount))}`)}${fld('f-day', 'Día del abono', `type="text" inputmode="numeric" ${val(d.day)}`)}`}
+      ${asset() ? `<label class="tog full" for="f-drip"><span>Reinvertir los dividendos<small>Cada cobro compra más acciones del mismo activo</small></span><input type="checkbox" role="switch" id="f-drip" ${d.drip ? 'checked' : ''}></label><div class="full" id="dripbox" ${d.drip ? '' : 'hidden'}>${fld('f-price', 'Precio por acción (€)', `${dec} ${val(inputNum(d.price))}`, 'Con él se calcula cuántas acciones compra cada cobro')}</div>` : ''}
       <label class="fd f" for="f-fr">Periodicidad<select id="f-fr">${opts().map(([v, l]) => `<option value="${v}" ${v === freq ? 'selected' : ''}>${l}</option>`).join('')}</select></label>
       <div class="full" id="mbox"></div>
       ${asset() ? '' : `<div class="full fields" id="range">${fld('f-from', 'Desde', `type="date" ${val(d.from)}`)}${fld('f-to', 'Hasta', `type="date" ${val(d.to)}`)}</div>`}
@@ -184,6 +197,7 @@ function sourceForm({ id, type, preset = {} }) {
         if (b.pre.months && !g('day').value) { months = new Set(b.pre.months); freq = String(freqOf(b.pre.months)); g('fr').value = freq; g('day').value = b.pre.payDay; g('ex').value = b.pre.exDay; g('exp').checked = b.pre.exPrev; drawMonths(); }
       };
       if (g('tk')) g('tk').oninput = prev;
+      if (g('drip')) g('drip').onchange = e => { $('#dripbox', el).hidden = !e.target.checked; if (e.target.checked) g('price').focus(); };
       if (g('cur')) g('cur').onchange = () => { const r = g('ret'); if (['19', '31,15', ''].includes(r.value)) r.value = g('cur').value === 'USD' ? '31,15' : '19'; drawEx(); };
       g('fr').onchange = e => { freq = e.target.value; if (freq === '1') months = new Set(ALL_MONTHS); else if (+freq > 1) fillFrom(Math.min(...months, 12)); drawMonths(); };
       $('#mbox', el).onclick = e => { const m = +e.target.closest('button')?.dataset.m; if (!m) return; if (freq === '0') months.has(m) ? months.delete(m) : months.add(m); else fillFrom(m); drawMonths(); $(`#mbox [data-m="${m}"]`, el).focus(); };
@@ -200,7 +214,7 @@ function sourceForm({ id, type, preset = {} }) {
         const p = { name: g('name').value.trim(), note: g('note').value.trim(), months: [...months].sort((a, b) => a - b), color: color || undefined, plain: plainIcon || undefined };
         if (!p.name) return fail('Pon un nombre.', g('name'));
         const n = parseNum(amt.value); if (!(n > 0)) return fail(asset() ? 'Indica el dividendo por acción.' : 'Indica el importe.', amt);
-        let lot = null;
+        let lot = null, drip = null;
         if (asset()) {
           const q = hasLots ? old.shares : parseNum(g('sh').value), ret = parseNum(g('ret').value || '0'), ex = g('ex').value ? +g('ex').value : day;
           if (!(q > 0) && !hasLots) return fail('Indica cuántas acciones tienes.', g('sh'));
@@ -208,6 +222,8 @@ function sourceForm({ id, type, preset = {} }) {
           if (!(Number.isInteger(ex) && ex >= 1 && ex <= 31)) return fail('El día de corte debe estar entre 1 y 31.', g('ex'));
           Object.assign(p, { ticker: g('tk').value.trim().toUpperCase(), cur: g('cur').value, ret, payDay: day, exDay: ex, exPrev: g('exp').checked, est: g('est').checked, extras });
           if (!hasLots) p.shares = q;
+          drip = { on: g('drip').checked, price: parseNum(g('price').value) };
+          if (drip.on && !(drip.price > 0)) return fail('Indica el precio por acción para calcular las reinversiones.', g('price'));
           if (g('bd')?.value) { const bp = parseNum(g('bp').value); lot = { date: g('bd').value, qty: q, ...(bp > 0 ? { price: bp } : {}) }; }
         } else {
           const from = g('from').value, to = g('to').value;
@@ -222,7 +238,9 @@ function sourceForm({ id, type, preset = {} }) {
         store.change(s => {
           let x = s[key].find(q => q.id === nid); const q = JSON.parse(text);
           if (!x) { if (old) return; x = { id: nid, active: true, [field]: n }; if (lot) x.lots = [{ ...lot }]; s[key].push(x); }
+          if (drip) { settleDrip(s, x, today); if (old && (x.lots || []).length) { if (!hasLots && q.shares !== old.shares) setPosition(s, x, q.shares, 0, today); delete q.shares; } }
           drop.forEach(k => delete x[k]); Object.assign(x, q);
+          if (drip) { if (drip.on) { x.drip = true; x.price = drip.price; x.dripFrom = x.dripFrom || today; } else { delete x.drip; delete x.dripFrom; } }
           if (back) { x[field] = n; if (old && amt.value !== amt0) delete x.hist; } else setForward(x, field, n, today);
         });
         sh.close(); toast(old ? 'Cambios guardados' : `${p.name} añadido`);

@@ -83,6 +83,56 @@ function valAt(src, field, date) {
   return h ? h[field] : src[field];
 }
 
+/* ---------- reinversión automática ----------
+   a.drip      los dividendos se reinvierten en el propio activo
+   a.price     precio por acción en euros con el que se estiman las compras
+   a.dripFrom  desde esta fecha se estiman; lo anterior ya está en las compras */
+const reinvests = a => !!(a.drip && a.dripFrom && a.price > 0);
+function paysOf(a, y, m) {
+  const out = [], prefix = `${y}-${pad(m)}`;
+  if (a.months.includes(m)) {
+    const date = clampDay(y, m, a.payDay), ex = a.exPrev ? addMonths(y, m, -1) : { y, m };
+    out.push({ id: a.id, date, ex: clampDay(ex.y, ex.m, a.exDay || a.payDay), per: valAt(a, 'perShare', date) });
+  }
+  for (const x of a.extras || []) if (x.pay && x.pay.startsWith(prefix)) out.push({ id: a.id + 'x' + x.pay, date: x.pay, ex: x.ex || x.pay, per: x.perShare, label: x.label || 'Extra' });
+  return out.sort((p, q) => p.date.localeCompare(q.date));
+}
+const addsUntil = (adds, d) => adds.reduce((s, x) => x.date < d ? s + x.qty : s, 0);
+/* Compras estimadas hasta una fecha: cada cobro compra acciones que cuentan para los siguientes */
+function dripAdds(S, a, until) {
+  const adds = []; if (!reinvests(a) || until < a.dripFrom) return adds;
+  let [y, m] = a.dripFrom.split('-').map(Number);
+  for (let i = 0; i < 1200 && `${y}-${pad(m)}` <= until.slice(0, 7); i++, { y, m } = addMonths(y, m, 1)) {
+    for (const p of paysOf(a, y, m)) {
+      if (p.date < a.dripFrom || p.date > until || !visible(a, p.date)) continue;
+      const shares = r6(sharesAt(a, p.ex) + addsUntil(adds, p.ex)), real = S.real[evKey('pay', p.id, p.date)];
+      const cents = real != null ? real : netCents(S, a, shares, p.per);
+      if (cents > 0) adds.push({ date: p.date, qty: r6(cents / 100 / a.price) });
+    }
+  }
+  return adds;
+}
+/* Acciones en una fecha, con las reinversiones estimadas */
+const heldAt = (S, a, d) => r6(sharesAt(a, d) + addsUntil(dripAdds(S, a, d), d));
+/* Pasa a compras las reinversiones estimadas de días anteriores */
+function settleDrip(S, a, today) {
+  if (!reinvests(a)) return;
+  const L = dripAdds(S, a, today).filter(x => x.date < today);
+  for (const x of L) (a.lots = a.lots || []).push({ date: x.date, qty: x.qty, price: a.price, drip: true, est: true });
+  a.shares = r6(a.shares + L.reduce((s, x) => s + x.qty, 0));
+  if (today > a.dripFrom) a.dripFrom = today;
+}
+/* Iguala la posición a la del bróker. La diferencia pequeña corrige las reinversiones estimadas; el resto queda como ajuste. */
+function setPosition(S, a, shares, price, today) {
+  settleDrip(S, a, today);
+  const L = (a.lots || []).filter(l => l.est), t = L.reduce((s, l) => s + l.qty, 0), diff = r6(shares - a.shares);
+  if (L.length && diff && Math.abs(diff) <= t * .25) {
+    let left = diff; L.forEach((l, i) => { const d = i === L.length - 1 ? left : r6(diff * l.qty / t); l.price = l.price * l.qty / (l.qty + d); l.qty = r6(l.qty + d); left = r6(left - d); });
+  } else if (diff) (a.lots = a.lots || []).push({ date: today, qty: diff, ...((price || a.price) > 0 ? { price: price || a.price } : {}), adj: true });
+  L.forEach(l => { delete l.est; });
+  a.shares = r6(shares); if (price > 0) a.price = price;
+}
+
 /* ---------- motor de cobros ----------
    Tipos: pay (dividendo) · bank (promoción) · int (interés)
    Las claves de «done» y «real» se conservan de la versión anterior. */
@@ -99,19 +149,12 @@ function eventsForMonth(S, y, m) {
     out.push(e);
   };
   for (const a of S.assets) {
-    if (a.months.includes(m)) {
-      const date = clampDay(y, m, a.payDay);
-      const ex = a.exPrev ? addMonths(y, m, -1) : { y, m };
-      const shares = sharesAt(a, clampDay(ex.y, ex.m, a.exDay || a.payDay));
-      if (shares > 0 && visible(a, date)) {
-        const per = valAt(a, 'perShare', date);
-        push({ type: 'pay', id: a.id, src: a.id, date, name: a.name, ticker: a.ticker, cents: netCents(S, a, shares, per), gross: grossCents(S, a, shares, per), shares, perShare: per, cur: a.cur, ret: a.ret || 0, est: !!a.est });
-      }
-    }
-    for (const x of a.extras || []) {
-      if (!x.pay || !x.pay.startsWith(prefix)) continue;
-      const shares = sharesAt(a, x.ex || x.pay);
-      if (shares > 0 && visible(a, x.pay)) push({ type: 'pay', id: a.id + 'x' + x.pay, src: a.id, date: x.pay, name: a.name, label: x.label || 'Extra', ticker: a.ticker, cents: netCents(S, a, shares, x.perShare), gross: grossCents(S, a, shares, x.perShare), shares, perShare: x.perShare, cur: a.cur, ret: a.ret || 0 });
+    const adds = dripAdds(S, a, clampDay(y, m, 31));
+    for (const p of paysOf(a, y, m)) {
+      const base = sharesAt(a, p.ex), shares = r6(base + addsUntil(adds, p.ex));
+      if (!(shares > 0) || !visible(a, p.date)) continue;
+      push({ type: 'pay', id: p.id, src: a.id, date: p.date, name: a.name, ...(p.label ? { label: p.label } : {}), ticker: a.ticker, cents: netCents(S, a, shares, p.per), gross: grossCents(S, a, shares, p.per), shares, grown: shares > base, perShare: p.per, cur: a.cur, ret: a.ret || 0, est: !p.label && !!a.est });
+      const e = out[out.length - 1]; if (reinvests(a) && e.date >= a.dripFrom) e.reinv = r6(e.cents / 100 / a.price);
     }
   }
   for (const b of S.banks) {
@@ -163,9 +206,10 @@ const isEnded = (b, today) => !!(b.to && b.to < today);
 /* Coste y rentabilidad: solo si todas las acciones vienen de compras con precio */
 function costOf(S, a) {
   const L = lotsOf(a);
-  if (!L.length || L.some(l => l.qty <= 0 || !(l.price > 0))) return null;
+  if (!L.length || L.some(l => (l.qty <= 0 && !l.adj) || !(l.price > 0))) return null;
   if (Math.abs(a.shares - L.reduce((s, l) => s + l.qty, 0)) > 0.001) return null;
-  return Math.round(L.reduce((s, l) => s + l.qty * l.price * rate(S, l.cur), 0) * 100);
+  const P = L.filter(l => l.qty > 0), q = P.reduce((s, l) => s + l.qty, 0);
+  return Math.round(P.reduce((s, l) => s + l.qty * l.price * rate(S, l.cur), 0) * a.shares / q * 100);
 }
 const annualNet = (S, a) => netCents(S, a, a.shares, a.perShare) * a.months.length;
 
@@ -207,4 +251,4 @@ function demoState(today) {
   });
 }
 
-if (typeof module !== 'undefined') module.exports = { eventsForMonth, sharesAt, monthSummary, upcoming, yearBySource, normalize, demoState, clampDay, parseNum, addMonths, costOf, annualNet, validateBackup, eur, sum, yearEvents, byType, relText };
+if (typeof module !== 'undefined') module.exports = { heldAt, settleDrip, setPosition, dripAdds, eventsForMonth, sharesAt, monthSummary, upcoming, yearBySource, normalize, demoState, clampDay, parseNum, addMonths, costOf, annualNet, validateBackup, eur, sum, yearEvents, byType, relText };
